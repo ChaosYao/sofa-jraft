@@ -1321,12 +1321,14 @@ public class NodeImpl implements Node, RaftServerService {
             if (osMxBean instanceof com.sun.management.OperatingSystemMXBean) {
                 final com.sun.management.OperatingSystemMXBean sunOs = (com.sun.management.OperatingSystemMXBean) osMxBean;
                 final long totalPhysMemMB = sunOs.getTotalPhysicalMemorySize() / (1024 * 1024);
-                final long usedPhysMemMB = totalPhysMemMB - sunOs.getFreePhysicalMemorySize() / (1024 * 1024);
+                final long procRssMB = readProcessRssMB();
+                final String procMemStr = procRssMB >= 0 ? String.format("%d/%d MB (rss/physTotal)", procRssMB,
+                    totalPhysMemMB) : "N/A (non-Linux)";
                 sb.append(String.format("  [CPU]     sysCpu=%-7s  procCpu=%s%n",
                     String.format("%.2f%%", sunOs.getSystemCpuLoad() * 100),
                     String.format("%.2f%%", sunOs.getProcessCpuLoad() * 100)));
-                sb.append(String.format("  [Memory]  physMem=%d/%d MB  jvmHeap=%d/%d/%d MB (used/total/max)%n",
-                    usedPhysMemMB, totalPhysMemMB, usedHeapMB, totalHeapMB, maxHeapMB));
+                sb.append(String.format("  [Memory]  procMem=%s  jvmHeap=%d/%d/%d MB (used/total/max)%n", procMemStr,
+                    usedHeapMB, totalHeapMB, maxHeapMB));
             } else {
                 sb.append(String.format("  [CPU]     sysLoadAvg=%.2f%n", osMxBean.getSystemLoadAverage()));
                 sb.append(String.format("  [Memory]  jvmHeap=%d/%d/%d MB (used/total/max)%n", usedHeapMB, totalHeapMB,
@@ -1388,8 +1390,8 @@ public class NodeImpl implements Node, RaftServerService {
             if (registry == null) {
                 sb.append("  [Repl]    N/A (enableMetrics=false, set NodeOptions.enableMetrics=true)\n");
             } else {
-                final long totalRequests = sumDashboardRequestCounts(registry);
-                sb.append(String.format("  [Request] total=%d%n", totalRequests));
+                final long totalPullRequests = getTimerCount(registry, "handle-pull-log-entry");
+                sb.append(String.format("  [Request] total=%d%n", totalPullRequests));
 
                 // Pull mode metrics
                 final Timer pullTimer = registry.getTimers().get("handle-pull-log-entry");
@@ -1430,18 +1432,6 @@ public class NodeImpl implements Node, RaftServerService {
         } catch (final Exception e) {
             LOG.warn("Node {} failed to log leader dashboard.", getNodeId(), e);
         }
-    }
-
-    private static long sumDashboardRequestCounts(final MetricRegistry registry) {
-        long total = 0;
-        total += getTimerCount(registry, "replicate-entries");
-        total += getTimerCount(registry, "handle-pull-log-entry");
-        total += getTimerCount(registry, "handle-append-entries");
-        total += getTimerCount(registry, "handle-read-index");
-        total += getTimerCount(registry, "request-vote");
-        total += getTimerCount(registry, "pre-vote");
-        total += getTimerCount(registry, "install-snapshot");
-        return total;
     }
 
     private static long getTimerCount(final MetricRegistry registry, final String name) {
@@ -1515,6 +1505,24 @@ public class NodeImpl implements Node, RaftServerService {
             LOG.warn("Failed to read /proc/diskstats: {}", e.getMessage());
         }
         return result;
+    }
+
+    /** Read the current process resident set size (physical memory actually used by this JVM)
+     *  from /proc/self/status VmRSS. Returns RSS in MB, or -1 if unavailable (non-Linux). */
+    private static long readProcessRssMB() {
+        try (final BufferedReader br = new BufferedReader(new FileReader("/proc/self/status"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) {
+                    // Format: "VmRSS:\t<number> kB"
+                    final String[] parts = line.substring("VmRSS:".length()).trim().split("\\s+");
+                    return Long.parseLong(parts[0]) / 1024;
+                }
+            }
+        } catch (final Exception e) {
+            LOG.warn("Failed to read /proc/self/status VmRSS: {}", e.getMessage());
+        }
+        return -1L;
     }
 
     private static String formatBandwidth(final long kbps) {
