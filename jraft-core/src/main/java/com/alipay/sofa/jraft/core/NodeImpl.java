@@ -220,11 +220,13 @@ public class NodeImpl implements Node, RaftServerService {
     private RepeatedTimer                                                  snapshotTimer;
     private ScheduledFuture<?>                                             transferTimer;
     private ScheduledFuture<?>                                             leaderResourceLogTask;
-    // Snapshot of prev network/disk counters for delta calculation in leader dashboard
+    // Snapshot of prev network/disk counters for delta calculation in leader dashboard.
+    // Network = this process's network namespace (per-pod in k8s/containers, whole host on bare metal).
+    // Disk    = this process's own block-device read/write bytes from /proc/self/io.
     private long                                                           prevNetRxBytes           = -1;
     private long                                                           prevNetTxBytes           = -1;
-    private long                                                           prevDiskReadSectors      = -1;
-    private long                                                           prevDiskWriteSectors     = -1;
+    private long                                                           prevDiskReadBytes        = -1;
+    private long                                                           prevDiskWriteBytes       = -1;
     // Baseline for cumulative commit rate (set after first 1000 commits to skip JVM warm-up)
     private volatile long                                                  firstCommitTimeMs        = -1;
     private volatile long                                                  firstCommitIndex         = -1;
@@ -1335,12 +1337,13 @@ public class NodeImpl implements Node, RaftServerService {
                     maxHeapMB));
             }
 
-            // Network bandwidth (Linux only, /proc/net/dev)
+            // Network bandwidth — this process's network namespace via /proc/self/net/dev
+            // (per-pod in k8s/containers, whole host on bare metal; Linux only).
             // Use actual elapsed ms between dashboard prints for accurate rate
             final long elapsedMs = this.lastDashboardTimeMs > 0 ? nowMs - this.lastDashboardTimeMs : -1;
             final long[] netStats = readNetStats();
             if (netStats[0] < 0) {
-                sb.append("  [Network] N/A (non-Linux or /proc/net/dev unreadable)\n");
+                sb.append("  [Network] N/A (non-Linux or /proc/self/net/dev unreadable)\n");
             } else if (this.prevNetRxBytes < 0 || elapsedMs <= 0) {
                 sb.append("  [Network] rx=N/A (first sample, will show next cycle)\n");
             } else {
@@ -1354,21 +1357,21 @@ public class NodeImpl implements Node, RaftServerService {
                 this.prevNetTxBytes = netStats[1];
             }
 
-            // Disk IO (Linux only, /proc/diskstats)
-            final long[] diskStats = readDiskStats();
+            // Disk IO — this process's own block-device bytes via /proc/self/io (Linux only)
+            final long[] diskStats = readProcessIoBytes();
             if (diskStats[0] < 0) {
-                sb.append("  [Disk IO] N/A (non-Linux or /proc/diskstats unreadable)\n");
-            } else if (this.prevDiskReadSectors < 0 || elapsedMs <= 0) {
+                sb.append("  [Disk IO] N/A (non-Linux or /proc/self/io unreadable)\n");
+            } else if (this.prevDiskReadBytes < 0 || elapsedMs <= 0) {
                 sb.append("  [Disk IO] read=N/A (first sample, will show next cycle)\n");
             } else {
-                final long readKBps = (diskStats[0] - this.prevDiskReadSectors) * 512L * 1000L / 1024L / elapsedMs;
-                final long writeKBps = (diskStats[1] - this.prevDiskWriteSectors) * 512L * 1000L / 1024L / elapsedMs;
+                final long readKBps = (diskStats[0] - this.prevDiskReadBytes) * 1000L / 1024L / elapsedMs;
+                final long writeKBps = (diskStats[1] - this.prevDiskWriteBytes) * 1000L / 1024L / elapsedMs;
                 sb.append(String.format("  [Disk IO] read=%-8s  write=%s%n", formatBandwidth(readKBps),
                     formatBandwidth(writeKBps)));
             }
             if (diskStats[0] >= 0) {
-                this.prevDiskReadSectors = diskStats[0];
-                this.prevDiskWriteSectors = diskStats[1];
+                this.prevDiskReadBytes = diskStats[0];
+                this.prevDiskWriteBytes = diskStats[1];
             }
 
             // Commit metrics: cumulative avg from commit #1001 onwards (skips JVM warm-up)
@@ -1439,11 +1442,12 @@ public class NodeImpl implements Node, RaftServerService {
         return timer != null ? timer.getCount() : 0L;
     }
 
-    /** Read total rx/tx bytes across all non-loopback interfaces from /proc/net/dev.
-     *  Returns {rxBytes, txBytes}, or {-1, -1} if unavailable. */
+    /** Read rx/tx bytes for this process's network namespace from /proc/self/net/dev.
+     *  In k8s/containers (own netns) this is per-pod traffic; on bare metal it equals the
+     *  whole host. Sums all interfaces except loopback. Returns {rx, tx}, or {-1, -1}. */
     private static long[] readNetStats() {
         final long[] result = { -1L, -1L };
-        try (final BufferedReader br = new BufferedReader(new FileReader("/proc/net/dev"))) {
+        try (final BufferedReader br = new BufferedReader(new FileReader("/proc/self/net/dev"))) {
             String line;
             long rxTotal = 0, txTotal = 0;
             boolean found = false;
@@ -1468,41 +1472,34 @@ public class NodeImpl implements Node, RaftServerService {
                 result[1] = txTotal;
             }
         } catch (final Exception e) {
-            LOG.warn("Failed to read /proc/net/dev: {}", e.getMessage());
+            LOG.warn("Failed to read /proc/self/net/dev: {}", e.getMessage());
         }
         return result;
     }
 
-    /** Read total read/write sectors across physical disks from /proc/diskstats.
-     *  Returns {readSectors, writeSectors}, or {-1, -1} if unavailable. */
-    private static long[] readDiskStats() {
+    /** Read this process's own block-device read/write bytes from /proc/self/io
+     *  (read_bytes/write_bytes = bytes actually fetched from / submitted to the storage layer).
+     *  Returns {readBytes, writeBytes}, or {-1, -1} if unavailable (non-Linux). */
+    private static long[] readProcessIoBytes() {
         final long[] result = { -1L, -1L };
-        try (final BufferedReader br = new BufferedReader(new FileReader("/proc/diskstats"))) {
+        try (final BufferedReader br = new BufferedReader(new FileReader("/proc/self/io"))) {
             String line;
-            long readTotal = 0, writeTotal = 0;
-            boolean found = false;
+            long readBytes = -1L, writeBytes = -1L;
             while ((line = br.readLine()) != null) {
-                final String[] parts = line.trim().split("\\s+");
-                if (parts.length < 10) {
-                    continue;
+                if (line.startsWith("read_bytes:")) {
+                    readBytes = Long.parseLong(line.substring("read_bytes:".length()).trim());
+                } else if (line.startsWith("write_bytes:")) {
+                    writeBytes = Long.parseLong(line.substring("write_bytes:".length()).trim());
                 }
-                final String dev = parts[2];
-                // Only count whole disks: sd*, vd*, nvme*n*, xvd* — skip partitions and loop/dm devices
-                if (!dev.matches("sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\\d+n\\d+")) {
-                    continue;
-                }
-                readTotal += Long.parseLong(parts[5]);
-                writeTotal += Long.parseLong(parts[9]);
-                found = true;
             }
-            if (found) {
-                result[0] = readTotal;
-                result[1] = writeTotal;
+            if (readBytes >= 0 && writeBytes >= 0) {
+                result[0] = readBytes;
+                result[1] = writeBytes;
             } else {
-                LOG.warn("No matching disk devices found in /proc/diskstats (expected sd*/vd*/nvme*/xvd*)");
+                LOG.warn("read_bytes/write_bytes not found in /proc/self/io");
             }
         } catch (final Exception e) {
-            LOG.warn("Failed to read /proc/diskstats: {}", e.getMessage());
+            LOG.warn("Failed to read /proc/self/io: {}", e.getMessage());
         }
         return result;
     }
@@ -1553,8 +1550,8 @@ public class NodeImpl implements Node, RaftServerService {
                 }
                 this.prevNetRxBytes = -1;
                 this.prevNetTxBytes = -1;
-                this.prevDiskReadSectors = -1;
-                this.prevDiskWriteSectors = -1;
+                this.prevDiskReadBytes = -1;
+                this.prevDiskWriteBytes = -1;
                 this.firstCommitTimeMs = -1;
                 this.firstCommitIndex = -1;
                 this.lastDashboardCommitIndex = -1;
