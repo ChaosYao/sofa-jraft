@@ -223,10 +223,12 @@ public class NodeImpl implements Node, RaftServerService {
     // Snapshot of prev network/disk counters for delta calculation in leader dashboard.
     // Network = this process's network namespace (per-pod in k8s/containers, whole host on bare metal).
     // Disk    = this process's own block-device read/write bytes from /proc/self/io.
+    // CPU     = this process's cgroup CPU usage (pod-level in k8s/containers).
     private long                                                           prevNetRxBytes           = -1;
     private long                                                           prevNetTxBytes           = -1;
     private long                                                           prevDiskReadBytes        = -1;
     private long                                                           prevDiskWriteBytes       = -1;
+    private long                                                           prevCpuUsageNanos        = -1;
     // Baseline for cumulative commit rate (set after first 1000 commits to skip JVM warm-up)
     private volatile long                                                  firstCommitTimeMs        = -1;
     private volatile long                                                  firstCommitIndex         = -1;
@@ -1319,6 +1321,9 @@ public class NodeImpl implements Node, RaftServerService {
             final long totalHeapMB = runtime.totalMemory() / (1024 * 1024);
             final long maxHeapMB = runtime.maxMemory() / (1024 * 1024);
 
+            // Actual elapsed ms between dashboard prints, used for all rate calcs (CPU/net/disk)
+            final long elapsedMs = this.lastDashboardTimeMs > 0 ? nowMs - this.lastDashboardTimeMs : -1;
+
             final OperatingSystemMXBean osMxBean = ManagementFactory.getOperatingSystemMXBean();
             if (osMxBean instanceof com.sun.management.OperatingSystemMXBean) {
                 final com.sun.management.OperatingSystemMXBean sunOs = (com.sun.management.OperatingSystemMXBean) osMxBean;
@@ -1326,9 +1331,32 @@ public class NodeImpl implements Node, RaftServerService {
                 final long procRssMB = readProcessRssMB();
                 final String procMemStr = procRssMB >= 0 ? String.format("%d/%d MB (rss/physTotal)", procRssMB,
                     totalPhysMemMB) : "N/A (non-Linux)";
-                sb.append(String.format("  [CPU]     sysCpu=%-7s  procCpu=%s%n",
-                    String.format("%.2f%%", sunOs.getSystemCpuLoad() * 100),
-                    String.format("%.2f%%", sunOs.getProcessCpuLoad() * 100)));
+
+                // CPU: prefer pod-level cgroup usage vs. CPU limit; fall back to host sysCpu
+                // when there is no cgroup CPU quota (bare metal or unlimited pod).
+                final double procCpuPct = sunOs.getProcessCpuLoad() * 100;
+                final long cpuNowNanos = readCgroupCpuUsageNanos();
+                final double cpuLimitCores = readCgroupCpuLimitCores();
+                if (cpuNowNanos >= 0 && cpuLimitCores > 0) {
+                    if (this.prevCpuUsageNanos >= 0 && elapsedMs > 0) {
+                        final double usedCores = (cpuNowNanos - this.prevCpuUsageNanos) / (elapsedMs * 1_000_000.0);
+                        final double pctOfLimit = usedCores / cpuLimitCores * 100.0;
+                        sb.append(String.format(
+                            "  [CPU]     podCpu=%.2f%% of limit (%.2f/%.2f cores)  procCpu=%.2f%%%n", pctOfLimit,
+                            usedCores, cpuLimitCores, procCpuPct));
+                    } else {
+                        sb.append(String.format(
+                            "  [CPU]     podCpu=N/A (first sample, will show next cycle)  procCpu=%.2f%%%n",
+                            procCpuPct));
+                    }
+                } else {
+                    sb.append(String.format("  [CPU]     sysCpu=%.2f%%  procCpu=%.2f%%%n",
+                        sunOs.getSystemCpuLoad() * 100, procCpuPct));
+                }
+                if (cpuNowNanos >= 0) {
+                    this.prevCpuUsageNanos = cpuNowNanos;
+                }
+
                 sb.append(String.format("  [Memory]  procMem=%s  jvmHeap=%d/%d/%d MB (used/total/max)%n", procMemStr,
                     usedHeapMB, totalHeapMB, maxHeapMB));
             } else {
@@ -1339,8 +1367,6 @@ public class NodeImpl implements Node, RaftServerService {
 
             // Network bandwidth — this process's network namespace via /proc/self/net/dev
             // (per-pod in k8s/containers, whole host on bare metal; Linux only).
-            // Use actual elapsed ms between dashboard prints for accurate rate
-            final long elapsedMs = this.lastDashboardTimeMs > 0 ? nowMs - this.lastDashboardTimeMs : -1;
             final long[] netStats = readNetStats();
             if (netStats[0] < 0) {
                 sb.append("  [Network] N/A (non-Linux or /proc/self/net/dev unreadable)\n");
@@ -1522,6 +1548,73 @@ public class NodeImpl implements Node, RaftServerService {
         return -1L;
     }
 
+    /** Read this process's cgroup cumulative CPU usage in nanoseconds (cgroup v2 cpu.stat
+     *  usage_usec, else cgroup v1 cpuacct.usage). Returns -1 if unavailable. */
+    private static long readCgroupCpuUsageNanos() {
+        // cgroup v2: /sys/fs/cgroup/cpu.stat contains "usage_usec <microseconds>"
+        try (final BufferedReader br = new BufferedReader(new FileReader("/sys/fs/cgroup/cpu.stat"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("usage_usec")) {
+                    return Long.parseLong(line.trim().split("\\s+")[1]) * 1000L;
+                }
+            }
+        } catch (final Exception ignored) {
+            // not cgroup v2 or unreadable; fall through to cgroup v1
+        }
+        // cgroup v1: cpuacct.usage is already in nanoseconds
+        final long v1 = readFirstLongFromFiles("/sys/fs/cgroup/cpuacct/cpuacct.usage",
+            "/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage");
+        return v1 != Long.MIN_VALUE ? v1 : -1L;
+    }
+
+    /** Read this process's cgroup CPU limit as a number of cores (quota/period).
+     *  Returns -1 if there is no quota (unlimited) or it is unreadable. */
+    private static double readCgroupCpuLimitCores() {
+        // cgroup v2: /sys/fs/cgroup/cpu.max = "<quota|max> <period>" (microseconds)
+        try (final BufferedReader br = new BufferedReader(new FileReader("/sys/fs/cgroup/cpu.max"))) {
+            final String s = br.readLine();
+            if (s != null) {
+                final String[] p = s.trim().split("\\s+");
+                if (p.length >= 2 && !"max".equals(p[0])) {
+                    final long quota = Long.parseLong(p[0]);
+                    final long period = Long.parseLong(p[1]);
+                    if (period > 0) {
+                        return (double) quota / period;
+                    }
+                }
+                return -1.0; // "max" or malformed => unlimited
+            }
+        } catch (final Exception ignored) {
+            // not cgroup v2; fall through to cgroup v1
+        }
+        // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us  (quota == -1 means unlimited)
+        final long quota = readFirstLongFromFiles("/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+            "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us");
+        final long period = readFirstLongFromFiles("/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+            "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us");
+        if (quota > 0 && period > 0) {
+            return (double) quota / period;
+        }
+        return -1.0;
+    }
+
+    /** Read the first line of the first readable file among {@code paths} as a long.
+     *  Returns Long.MIN_VALUE if none is readable. */
+    private static long readFirstLongFromFiles(final String... paths) {
+        for (final String path : paths) {
+            try (final BufferedReader br = new BufferedReader(new FileReader(path))) {
+                final String s = br.readLine();
+                if (s != null && !s.trim().isEmpty()) {
+                    return Long.parseLong(s.trim());
+                }
+            } catch (final Exception ignored) {
+                // file may not exist for this cgroup layout; try next
+            }
+        }
+        return Long.MIN_VALUE;
+    }
+
     private static String formatBandwidth(final long kbps) {
         if (kbps >= 1024) {
             return String.format("%.1f MB/s", kbps / 1024.0);
@@ -1552,6 +1645,7 @@ public class NodeImpl implements Node, RaftServerService {
                 this.prevNetTxBytes = -1;
                 this.prevDiskReadBytes = -1;
                 this.prevDiskWriteBytes = -1;
+                this.prevCpuUsageNanos = -1;
                 this.firstCommitTimeMs = -1;
                 this.firstCommitIndex = -1;
                 this.lastDashboardCommitIndex = -1;
