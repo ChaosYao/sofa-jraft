@@ -120,7 +120,6 @@ import com.alipay.sofa.jraft.util.Platform;
 import com.alipay.sofa.jraft.util.RepeatedTimer;
 import com.alipay.sofa.jraft.util.Requires;
 import com.alipay.sofa.jraft.util.RpcFactoryHelper;
-import com.alipay.sofa.jraft.util.RpcTrafficStats;
 import com.alipay.sofa.jraft.util.SignalHelper;
 import com.alipay.sofa.jraft.util.SystemPropertyUtil;
 import com.alipay.sofa.jraft.util.ThreadHelper;
@@ -222,10 +221,9 @@ public class NodeImpl implements Node, RaftServerService {
     private ScheduledFuture<?>                                             transferTimer;
     private ScheduledFuture<?>                                             leaderResourceLogTask;
     // Snapshot of prev network/disk counters for delta calculation in leader dashboard.
-    // Network = app-level RPC bytes received/sent by this process (RpcTrafficStats).
+    // Network = loopback (lo) bytes of this process's network namespace from /proc/self/net/dev.
     // Disk    = this process's own block-device read/write bytes from /proc/self/io.
-    private long                                                           prevRpcRxBytes           = -1;
-    private long                                                           prevRpcTxBytes           = -1;
+    private long                                                           prevLoBytes              = -1;
     private long                                                           prevDiskReadBytes        = -1;
     private long                                                           prevDiskWriteBytes       = -1;
     // Baseline for cumulative commit rate (set after first 1000 commits to skip JVM warm-up)
@@ -1344,10 +1342,11 @@ public class NodeImpl implements Node, RaftServerService {
                     maxHeapMB));
             }
 
-            // Network — app-level RPC traffic of this process (serialized protobuf bytes of every
-            // RPC message received/sent, recorded by the gRPC RpcServer/RpcClient). Independent of
-            // how a sidecar routes it (NFD Unix socket, TCP passthrough, cache hits).
-            appendRpcTraffic(sb, elapsedMs);
+            // Network — loopback traffic of this pod's network namespace. With the iptables
+            // redirect to the sidecar, every raft RPC (pull included) crosses lo between the raft
+            // process and the adapter, so this is all of raft's RPC traffic incl. gRPC/TCP/IP
+            // overhead. lo rx always equals tx, so a single (both-directions) value is shown.
+            appendLoopbackTraffic(sb, elapsedMs);
 
             // Disk IO — this process's own block-device bytes via /proc/self/io (Linux only)
             final long[] diskStats = readProcessIoBytes();
@@ -1434,25 +1433,47 @@ public class NodeImpl implements Node, RaftServerService {
         return timer != null ? timer.getCount() : 0L;
     }
 
-    /** Append the [Network] line: this process's app-level RPC rx/tx rate (serialized protobuf
-     *  bytes from {@link RpcTrafficStats}), over the same elapsedMs window as Disk IO. */
-    private void appendRpcTraffic(final StringBuilder sb, final long elapsedMs) {
-        final long rx = RpcTrafficStats.rxBytes();
-        final long tx = RpcTrafficStats.txBytes();
-        final long prevRx = this.prevRpcRxBytes;
-        final long prevTx = this.prevRpcTxBytes;
-        this.prevRpcRxBytes = rx;
-        this.prevRpcTxBytes = tx;
-
-        if (rx == 0 && tx == 0) {
-            sb.append("  [Network] N/A (no RPC traffic recorded; only the gRPC RPC impl is instrumented)\n");
-        } else if (prevRx < 0 || elapsedMs <= 0) {
-            sb.append("  [Network] rx=N/A (first sample, will show next cycle)\n");
-        } else {
-            final long rxBps = (rx - prevRx) * 1000L / elapsedMs;
-            final long txBps = (tx - prevTx) * 1000L / elapsedMs;
-            sb.append(String.format("  [Network] rx=%-11s tx=%s%n", formatBytesRate(rxBps), formatBytesRate(txBps)));
+    /** Append the [Network] line: loopback (lo) byte rate of this network namespace, over the
+     *  same elapsedMs window as Disk IO. */
+    private void appendLoopbackTraffic(final StringBuilder sb, final long elapsedMs) {
+        final long lo = readLoopbackBytes();
+        final long prevLo = this.prevLoBytes;
+        if (lo >= 0) {
+            this.prevLoBytes = lo;
         }
+
+        if (lo < 0) {
+            sb.append("  [Network] N/A (non-Linux or no lo in /proc/self/net/dev)\n");
+        } else if (prevLo < 0 || elapsedMs <= 0) {
+            sb.append("  [Network] lo=N/A (first sample, will show next cycle)\n");
+        } else {
+            final long loBps = (lo - prevLo) * 1000L / elapsedMs;
+            sb.append(String.format("  [Network] lo=%s (both directions, incl. protocol overhead)%n",
+                formatBytesRate(loBps)));
+        }
+    }
+
+    /** Read the loopback interface's cumulative bytes from /proc/self/net/dev. On lo every packet
+     *  is both sent and received, so tx bytes == rx bytes == total of both directions.
+     *  Returns -1 if unavailable (non-Linux or no lo line). */
+    private static long readLoopbackBytes() {
+        try (final BufferedReader br = new BufferedReader(new FileReader("/proc/self/net/dev"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                final int colon = line.indexOf(':');
+                if (colon < 0 || !"lo".equals(line.substring(0, colon).trim())) {
+                    continue;
+                }
+                final String[] parts = line.substring(colon + 1).trim().split("\\s+");
+                if (parts.length >= 9) {
+                    // parts[8] = tx bytes (equals parts[0] rx bytes on loopback)
+                    return Long.parseLong(parts[8]);
+                }
+            }
+        } catch (final Exception e) {
+            LOG.warn("Failed to read /proc/self/net/dev: {}", e.getMessage());
+        }
+        return -1L;
     }
 
     private static String formatBytesRate(final long bytesPerSec) {
@@ -1536,8 +1557,7 @@ public class NodeImpl implements Node, RaftServerService {
                     this.leaderResourceLogTask.cancel(false);
                     this.leaderResourceLogTask = null;
                 }
-                this.prevRpcRxBytes = -1;
-                this.prevRpcTxBytes = -1;
+                this.prevLoBytes = -1;
                 this.prevDiskReadBytes = -1;
                 this.prevDiskWriteBytes = -1;
                 this.firstCommitTimeMs = -1;
