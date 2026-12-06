@@ -49,6 +49,7 @@ import com.alipay.sofa.jraft.rpc.RpcUtils;
 import com.alipay.sofa.jraft.util.DirectExecutor;
 import com.alipay.sofa.jraft.util.Endpoint;
 import com.alipay.sofa.jraft.util.Requires;
+import com.alipay.sofa.jraft.util.RpcTrafficStats;
 import com.alipay.sofa.jraft.util.SystemPropertyUtil;
 import com.google.protobuf.Message;
 
@@ -145,10 +146,12 @@ public class GrpcClient implements RpcClient {
         final CallOptions callOpts = CallOptions.DEFAULT.withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS);
         final Executor executor = callback.executor() != null ? callback.executor() : DirectExecutor.INSTANCE;
 
+        RpcTrafficStats.recordTx(request);
         ClientCalls.asyncUnaryCall(ch.newCall(method, callOpts), (Message) request, new StreamObserver<Message>() {
 
             @Override
             public void onNext(final Message value) {
+                RpcTrafficStats.recordRx(value);
                 executor.execute(() -> callback.complete(value, null));
             }
 

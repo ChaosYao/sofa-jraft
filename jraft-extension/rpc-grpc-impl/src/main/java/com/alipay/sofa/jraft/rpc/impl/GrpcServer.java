@@ -51,6 +51,7 @@ import com.alipay.sofa.jraft.rpc.RpcServer;
 import com.alipay.sofa.jraft.util.ExecutorServiceHelper;
 import com.alipay.sofa.jraft.util.NamedThreadFactory;
 import com.alipay.sofa.jraft.util.Requires;
+import com.alipay.sofa.jraft.util.RpcTrafficStats;
 import com.alipay.sofa.jraft.util.ThreadPoolUtil;
 import com.alipay.sofa.jraft.util.internal.ThrowUtil;
 import com.google.protobuf.Message;
@@ -145,6 +146,7 @@ public class GrpcServer implements RpcServer {
 
         final ServerCallHandler<Message, Message> handler = ServerCalls.asyncUnaryCall(
                 (request, responseObserver) -> {
+                    RpcTrafficStats.recordRx(request);
                     final SocketAddress remoteAddress = RemoteAddressInterceptor.getRemoteAddress();
                     final Connection conn = ConnectionInterceptor.getCurrentConnection(this.closedEventListeners);
 
@@ -153,6 +155,7 @@ public class GrpcServer implements RpcServer {
                         @Override
                         public void sendResponse(final Object responseObj) {
                             try {
+                                RpcTrafficStats.recordTx(responseObj);
                                 responseObserver.onNext((Message) responseObj);
                                 responseObserver.onCompleted();
                             } catch (final Throwable t) {
