@@ -1790,6 +1790,9 @@ public class Replicator implements ThreadId.OnError {
             RecycleUtil.recycle(recyclable);
             ThrowUtil.throwException(t);
         }
+        // Push mode: count every AppendEntries carrying log entries sent to a follower
+        // (shown as [Request] total in the leader dashboard).
+        this.nodeMetrics.recordTimes("replicate-entries-sent", 1);
         addInflight(RequestType.AppendEntries, nextSendingIndex, request.getEntriesCount(), request.getData().size(),
             seq, rpcFuture);
 

@@ -127,6 +127,7 @@ import com.alipay.sofa.jraft.util.ThreadId;
 import com.alipay.sofa.jraft.util.Utils;
 import com.alipay.sofa.jraft.util.concurrent.LongHeldDetectingReadWriteLock;
 import com.alipay.sofa.jraft.util.timer.RaftTimerFactory;
+import com.codahale.metrics.Counter;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.Snapshot;
@@ -1384,8 +1385,15 @@ public class NodeImpl implements Node, RaftServerService {
             if (registry == null) {
                 sb.append("  [Repl]    N/A (enableMetrics=false, set NodeOptions.enableMetrics=true)\n");
             } else {
-                final long totalPullRequests = getTimerCount(registry, "handle-pull-log-entry");
-                sb.append(String.format("  [Request] total=%d%n", totalPullRequests));
+                // Pull mode (enableReplicatorNotify): pull requests the leader handled.
+                // Push mode: AppendEntries carrying log entries the leader sent to followers.
+                if (this.raftOptions.isEnableReplicatorNotify()) {
+                    sb.append(String.format("  [Request] total=%d (pull requests handled)%n",
+                        getTimerCount(registry, "handle-pull-log-entry")));
+                } else {
+                    sb.append(String.format("  [Request] total=%d (log entry sends to followers)%n",
+                        getCounterCount(registry, "replicate-entries-sent")));
+                }
 
                 // Pull mode metrics
                 final Timer pullTimer = registry.getTimers().get("handle-pull-log-entry");
@@ -1431,6 +1439,11 @@ public class NodeImpl implements Node, RaftServerService {
     private static long getTimerCount(final MetricRegistry registry, final String name) {
         final Timer timer = registry.getTimers().get(name);
         return timer != null ? timer.getCount() : 0L;
+    }
+
+    private static long getCounterCount(final MetricRegistry registry, final String name) {
+        final Counter counter = registry.getCounters().get(name);
+        return counter != null ? counter.getCount() : 0L;
     }
 
     /** Append the [Network] line: loopback (lo) byte rate of this network namespace, over the
